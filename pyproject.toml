@@ -1,0 +1,12 @@
+[project]
+name = "lloca-transformer"
+version = "0.1.0"
+dependencies = [
+    "einops==0.8.1",
+    "energyflow==1.4.0",
+    "numpy==2.3.3",
+    "torch==2.8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
