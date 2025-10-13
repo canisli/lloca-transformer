@@ -1,58 +1,92 @@
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
+from typing import Dict
 
-def minkowski_metric(device=None, dtype=torch.float32):
+def minkowski_metric(device=None, dtype=torch.float32) -> torch.Tensor:
+    """Return the Minkowski metric tensor with signature (+, -, -, -).
+
+    Parameters
+    ----------
+    device : torch.device or None
+        Target device.
+    dtype : torch.dtype
+        Tensor dtype.
+
+    Returns
+    -------
+    torch.Tensor
+        4x4 Minkowski metric.
+    """
     g = torch.tensor([[1., 0., 0., 0.],
                       [0., -1., 0., 0.],
                       [0., 0., -1., 0.],
                       [0., 0., 0., -1.]], dtype=dtype, device=device)
     return g
 
-def minkowski_dot(a, b):
+def minkowski_dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Minkowski inner product with (+, -, -, -) signature.
+
+    Parameters
+    ----------
+    a, b : torch.Tensor
+        Tensors with last dimension 4.
+
+    Returns
+    -------
+    torch.Tensor
+        The inner product with last dimension reduced.
     """
-    a, b: (..., 4)
-    returns: (...,)
-    """
-    # (+,-,-,-) signature
     return a[..., 0] * b[..., 0] - (a[..., 1:] * b[..., 1:]).sum(dim=-1)
 
-def minkowski_norm(a, eps=1e-8):
-    """
-    a: (..., 4)
-    returns: (...,) with sqrt(max(<a,a>, eps))
+def minkowski_norm(a: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """Minkowski norm sqrt(max(<a, a>, eps)).
+
+    Ensure numerical stability via lower bound `eps`.
     """
     s = minkowski_dot(a, a)
     return torch.sqrt(torch.clamp(s, min=eps))
 
-def apply_lorentz(L: torch.tensor, v: torch.tensor):
-    """Apply Lorentz transform L (...,4,4) to 4-vector v (...,4)."""
+def apply_lorentz(L: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Apply Lorentz transform(s) to 4-vector(s).
 
-    if v.ndim == L.ndim - 1:
+    Accepted broadcast patterns ("..." denotes any leading batch dims):
+    - Pairwise:         L(..., 4, 4) with v(..., 4)           → (..., 4)
+    - Per-receiver dim: L(..., 4, 4) with v(..., M, 4)        → (..., M, 4) applying L to every M
+    - Single global L:  L(4, 4)        with v(..., M, 4)      → (..., M, 4)
+    """
+    if v.ndim == L.ndim - 1:  # Pairwise
         return torch.einsum('...ij,...j->...i', L, v)
-    elif v.ndim == L.ndim:
+    elif v.ndim == L.ndim:  # Per-receiver dim
         return torch.einsum('...ij,...mj->...mi', L, v)
-    elif L.ndim == 2:
+    elif L.ndim == 2:  # Single global L
         return torch.einsum('ij,...mj->...mi', L, v)
     else:
         raise ValueError(f'Incompatible shapes: L={L.shape}, v={v.shape}')
 
-def masked_softmax(logits, mask, dim=-1):
-    """
-    logits: (..., N)
-    mask:   (..., N) with 1 for valid, 0 for pad
+def masked_softmax(logits: torch.Tensor, mask: torch.Tensor, dim: int = -1) -> torch.Tensor:
+    """Numerically stable softmax with mask.
+
+    Parameters
+    ----------
+    logits : torch.Tensor
+        Input tensor (..., N).
+    mask : torch.Tensor
+        Broadcastable to logits; 1 for valid, 0 for padding.
+    dim : int
+        Dimension over which to softmax.
     """
     neg_inf = torch.finfo(logits.dtype).min
     masked = logits.masked_fill(mask == 0, neg_inf)
-    # subtract max for stability
     m = torch.amax(masked, dim=dim, keepdim=True)
     exps = torch.exp(masked - m)
-    exps = exps * mask  # ensure padded positions are zero
+    exps = exps * mask
     denom = exps.sum(dim=dim, keepdim=True).clamp_min(1e-20)
     return exps / denom
 
 class MLP(nn.Module):
-    def __init__(self, in_dim, hidden=64, out_dim=1, num_layers=2, act=nn.SiLU):
+    """Simple feedforward network used by FramesNet."""
+
+    def __init__(self, in_dim: int, hidden: int = 64, out_dim: int = 1, num_layers: int = 2, act=nn.SiLU):
         super().__init__()
         layers = []
         d = in_dim
@@ -62,7 +96,7 @@ class MLP(nn.Module):
         layers += [nn.Linear(d, out_dim)]
         self.net = nn.Sequential(*layers)
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.net(x)
 
 class FramesNet(nn.Module):
@@ -123,23 +157,15 @@ class FramesNet(nn.Module):
         beta2 = (beta * beta).sum(dim=-1, keepdim=True)
         gamma = 1.0 / torch.sqrt(torch.clamp(1.0 - beta2, min=eps))  # (..., 1)
 
-        # components
-        bx, by, bz = beta.unbind(dim=-1)
+        # spatial 3x3 block: I + (gamma-1) * beta beta^T / |beta|^2
         gamma_minus_1 = gamma - 1.0
-        # Avoid division by zero in outer term
         denom = torch.clamp(beta2, min=eps)
         outer = (gamma_minus_1 / denom)[..., None] * (beta[..., :, None] * beta[..., None, :])  # (..., 3, 3)
-
-        # spatial 3x3 block: I + (gamma-1) * beta beta^T / |beta|^2
         I3 = torch.eye(3, device=beta.device, dtype=beta.dtype)
         I3 = I3.view(*((1,) * (beta.dim() - 1)), 3, 3)
         R3 = I3 + outer
 
         # assemble 4x4
-        zeros_3 = torch.zeros_like(beta)
-        top_row = torch.stack([gamma.squeeze(-1), -gamma.squeeze(-1) * bx, -gamma.squeeze(-1) * by, -gamma.squeeze(-1) * bz], dim=-1)
-        col0 = torch.stack([-gamma.squeeze(-1) * bx, -gamma.squeeze(-1) * by, -gamma.squeeze(-1) * bz], dim=-1)[..., None]
-
         B = torch.zeros(*beta.shape[:-1], 4, 4, device=beta.device, dtype=beta.dtype)
         B[..., 0, 0] = gamma.squeeze(-1)
         B[..., 0, 1:] = -gamma.squeeze(-1)[..., None] * beta
@@ -153,12 +179,24 @@ class FramesNet(nn.Module):
         scalars: torch.Tensor = None,
         mask: torch.Tensor = None,
         global_transform_for_diagnostics: torch.Tensor = None,
-    ) -> dict:
-        """
-        momenta: (B, N, 4)
-        scalars: (B, N, S) or None
-        mask:    (B, N) or None
-        global_transform_for_diagnostics: optional (4,4) or (B,4,4)
+    ) -> Dict[str, torch.Tensor]:
+        """Compute per-particle local Lorentz frames L_i = R_i @ B_i.
+
+        Parameters
+        ----------
+        momenta : torch.Tensor
+            Shape (B, N, 4): time-like four-momenta p_i with signature (+, -, -, -).
+        scalars : torch.Tensor or None
+            Shape (B, N, S): optional scalar features.
+        mask : torch.Tensor or None
+            Shape (B, N): 1 for valid particle, 0 for padding.
+        global_transform_for_diagnostics : torch.Tensor or None
+            Optional (4, 4) or (B, 4, 4) matrix to check equivariance.
+
+        Returns
+        -------
+        dict
+            Contains L, L_inv, B, R, v, gamma, and diagnostics.
         """
         device = momenta.device
         dtype = momenta.dtype
